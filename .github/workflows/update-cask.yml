@@ -68,10 +68,18 @@ jobs:
             echo "::error::Verified macOS Desktop asset has no boolean signature status."
             exit 1
           }
+          DMG_MOUNT="$RUNNER_TEMP/veasel-dmg-mount"
+          mkdir -p "$DMG_MOUNT"
+          hdiutil attach -nobrowse -readonly -mountpoint "$DMG_MOUNT" "$DESKTOP_ASSET" >/dev/null
+          trap 'hdiutil detach "$DMG_MOUNT" >/dev/null 2>&1 || true' EXIT
+          DESKTOP_APP="$(python3 scripts/desktop_bundle.py detect "$DMG_MOUNT")"
+          hdiutil detach "$DMG_MOUNT" >/dev/null
+          trap - EXIT
           CURRENT_VERSION="$(sed -nE 's/^  version "([^"]+)"$/\1/p' Casks/veasel-code.rb)"
           CURRENT_SHA="$(sed -nE 's/^  sha256 "([^"]+)"$/\1/p' Casks/veasel-code.rb)"
           CURRENT_DESKTOP_VERSION="$(sed -nE 's/^  version "([^"]+)"$/\1/p' Casks/veasel-desktop.rb)"
           CURRENT_DESKTOP_SHA="$(sed -nE 's/^  sha256 "([^"]+)"$/\1/p' Casks/veasel-desktop.rb)"
+          CURRENT_DESKTOP_APP="$(python3 scripts/desktop_bundle.py app-name Casks/veasel-desktop.rb)"
           TITLE="chore: update Veasel Code to ${TAG}"
           OPEN_PULL_REQUEST="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" | jq -c \
             --arg title "$TITLE" \
@@ -87,7 +95,8 @@ jobs:
           EXISTING_PR="$(jq -r '.number // empty' <<< "$OPEN_PULL_REQUEST")"
           EXISTING_BRANCH="$(jq -r '.head.ref // empty' <<< "$OPEN_PULL_REQUEST")"
           if [[ "$CURRENT_VERSION" == "$VERSION" && "$CURRENT_SHA" == "$SHA" && \
-                "$CURRENT_DESKTOP_VERSION" == "$VERSION" && "$CURRENT_DESKTOP_SHA" == "$DESKTOP_SHA" ]]; then
+                "$CURRENT_DESKTOP_VERSION" == "$VERSION" && "$CURRENT_DESKTOP_SHA" == "$DESKTOP_SHA" && \
+                "$CURRENT_DESKTOP_APP" == "$DESKTOP_APP" ]]; then
             SKIP_UPDATE=true
             ALREADY_CURRENT=true
             echo "::notice::Cask already matches verified release ${TAG}; skipping branch and PR steps while retaining the install smoke test."
@@ -109,6 +118,7 @@ jobs:
             echo "desktop_sha=$DESKTOP_SHA"
             echo "desktop_url=$DESKTOP_URL"
             echo "desktop_signed=$DESKTOP_SIGNED"
+            echo "desktop_app=$DESKTOP_APP"
             echo "branch=$EXISTING_BRANCH"
             echo "skip_update=$SKIP_UPDATE"
             echo "already_current=$ALREADY_CURRENT"
@@ -132,10 +142,11 @@ jobs:
           DESKTOP_URL: ${{ steps.release.outputs.desktop_url }}
           DESKTOP_SHA: ${{ steps.release.outputs.desktop_sha }}
           DESKTOP_SIGNED: ${{ steps.release.outputs.desktop_signed }}
+          DESKTOP_APP: ${{ steps.release.outputs.desktop_app }}
         run: |
           ruby -e '
             { "Casks/veasel-code.rb" => { "URL" => "url", "SHA" => "sha256" },
-              "Casks/veasel-desktop.rb" => { "DESKTOP_URL" => "url", "DESKTOP_SHA" => "sha256" } }.each do |path, fields|
+              "Casks/veasel-desktop.rb" => { "DESKTOP_URL" => "url", "DESKTOP_SHA" => "sha256", "DESKTOP_APP" => "app" } }.each do |path, fields|
               body = File.read(path)
               fields.each do |variable, field|
                 pattern = /^  #{field} \".*\"$/
@@ -172,7 +183,7 @@ jobs:
           test -x "$(dirname "$executable")/veasel-tui"
           test -f "$(dirname "$executable")/build.json"
           brew install --cask veasel-labs/tap/veasel-desktop
-          test -x /Applications/Veasel.app/Contents/MacOS/Veasel
+          python3 scripts/desktop_bundle.py verify-installed Casks/veasel-desktop.rb
       - name: Commit release update
         id: pull-request
         if: steps.release.outputs.skip_update != 'true'
