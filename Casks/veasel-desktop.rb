@@ -1,8 +1,8 @@
 cask "veasel-desktop" do
-  version "0.134.2-next.0"
-  sha256 "23f4983f85e2b71cb966027d8ec25c497549b9231baf260205e4f31f73962564"
+  version "0.140.0-next.0"
+  sha256 "77bda8a598a30fab18cc0c61c5b83d861f1823eb0861e5e96535db937f8f2aac"
 
-  url "https://github.com/veasel-labs/veasel/releases/download/v0.134.2-next.0/veasel-desktop-0.134.2-next.0-mac-arm64.dmg"
+  url "https://github.com/veasel-labs/veasel/releases/download/v0.140.0-next.0/veasel-desktop-0.140.0-next.0-mac-arm64.dmg"
   name "Veasel Desktop"
   desc "Local-first coding workspace with Focus and World"
   homepage "https://veasel.dev/"
