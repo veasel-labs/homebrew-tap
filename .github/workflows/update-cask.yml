@@ -33,92 +33,120 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ -n "$INPUT_TAG" ]]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$(gh api 'repos/veasel-labs/veasel/releases?per_page=100' --jq '[.[] | select(.draft == false)][0].tag_name // empty')"
+          RESOLVED_JSON="$RUNNER_TEMP/resolved-releases.json"
+          python3 scripts/resolve_releases.py \
+            --cli-cask Casks/veasel-code.rb \
+            --desktop-cask Casks/veasel-desktop.rb \
+            --input-tag "$INPUT_TAG" > "$RESOLVED_JSON"
+          cat "$RESOLVED_JSON"
+
+          CLI_TAG="$(jq -r '.cli_tag' "$RESOLVED_JSON")"
+          CLI_VERSION="$(jq -r '.cli_version' "$RESOLVED_JSON")"
+          CLI_URL="$(jq -r '.cli_url' "$RESOLVED_JSON")"
+          CLI_UPDATE="$(jq -r '.cli_update' "$RESOLVED_JSON")"
+          DESKTOP_TAG="$(jq -r '.desktop_tag' "$RESOLVED_JSON")"
+          DESKTOP_VERSION="$(jq -r '.desktop_version' "$RESOLVED_JSON")"
+          DESKTOP_URL="$(jq -r '.desktop_url' "$RESOLVED_JSON")"
+          DESKTOP_UPDATE="$(jq -r '.desktop_update' "$RESOLVED_JSON")"
+          ALREADY_CURRENT="$(jq -r '.already_current' "$RESOLVED_JSON")"
+          PR_TITLE="$(jq -r '.pr_title' "$RESOLVED_JSON")"
+          BRANCH_PREFIX="$(jq -r '.branch_prefix' "$RESOLVED_JSON")"
+
+          CLI_SHA=""
+          if [[ "$CLI_UPDATE" == "true" ]]; then
+            CLI_DIR="$RUNNER_TEMP/veasel-cli-release"
+            mkdir -p "$CLI_DIR"
+            gh release download "$CLI_TAG" --repo veasel-labs/veasel --dir "$CLI_DIR" \
+              --pattern 'veasel-macOS.tar.gz' \
+              --pattern 'release.json'
+            CLI_SHA="$(python3 scripts/verify_release.py "$CLI_TAG" "$CLI_DIR/release.json" "$CLI_DIR/veasel-macOS.tar.gz")"
           fi
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-next\.[0-9]+)?$ ]] || {
-            echo "::error::Unexpected Veasel release tag: $TAG"
-            exit 1
-          }
-          URL="https://github.com/veasel-labs/veasel/releases/download/${TAG}/veasel-macOS.tar.gz"
-          RELEASE_METADATA="$(gh api "repos/veasel-labs/veasel/releases/tags/${TAG}")"
-          jq -e --arg tag "$TAG" '.tag_name == $tag and .draft == false and .immutable == true' \
-            <<<"$RELEASE_METADATA" >/dev/null || {
-              echo "::error::Veasel release $TAG is not an immutable published release."
+
+          DESKTOP_SHA=""
+          DESKTOP_SIGNED=""
+          DESKTOP_APP=""
+          if [[ "$DESKTOP_UPDATE" == "true" ]]; then
+            DESKTOP_DIR="$RUNNER_TEMP/veasel-desktop-release"
+            mkdir -p "$DESKTOP_DIR"
+            DESKTOP_ASSET_NAME="veasel-desktop-${DESKTOP_VERSION}-mac-arm64.dmg"
+            gh release download "$DESKTOP_TAG" --repo veasel-labs/veasel --dir "$DESKTOP_DIR" \
+              --pattern "$DESKTOP_ASSET_NAME" \
+              --pattern 'release.json'
+            DESKTOP_ASSET="$DESKTOP_DIR/$DESKTOP_ASSET_NAME"
+            DESKTOP_MANIFEST="$DESKTOP_DIR/release.json"
+            DESKTOP_SHA="$(python3 scripts/verify_release.py --desktop "$DESKTOP_TAG" "$DESKTOP_MANIFEST" "$DESKTOP_ASSET")"
+            DESKTOP_SIGNED="$(jq -r --arg asset_name "$DESKTOP_ASSET_NAME" \
+              '.assets[] | select(.name == $asset_name) | .signed' "$DESKTOP_MANIFEST")"
+            [[ "$DESKTOP_SIGNED" == true || "$DESKTOP_SIGNED" == false ]] || {
+              echo "::error::Verified macOS Desktop asset has no boolean signature status."
               exit 1
             }
-          VERSION="${TAG#v}"
-          DESKTOP_URL="https://github.com/veasel-labs/veasel/releases/download/${TAG}/veasel-desktop-${VERSION}-mac-arm64.dmg"
-          RELEASE_DIR="$RUNNER_TEMP/veasel-release"
-          mkdir -p "$RELEASE_DIR"
-          gh release download "$TAG" --repo veasel-labs/veasel --dir "$RELEASE_DIR" \
-            --pattern 'veasel-macOS.tar.gz' \
-            --pattern "veasel-desktop-${VERSION}-mac-arm64.dmg" \
-            --pattern 'release.json'
-          CLI_ARCHIVE="$RELEASE_DIR/veasel-macOS.tar.gz"
-          DESKTOP_ASSET="$RELEASE_DIR/veasel-desktop-${VERSION}-mac-arm64.dmg"
-          RELEASE_MANIFEST="$RELEASE_DIR/release.json"
-          SHA="$(python3 scripts/verify_release.py "$TAG" "$RELEASE_MANIFEST" "$CLI_ARCHIVE")"
-          DESKTOP_SHA="$(python3 scripts/verify_release.py --desktop "$TAG" "$RELEASE_MANIFEST" "$DESKTOP_ASSET")"
-          DESKTOP_SIGNED="$(jq -r --arg asset_name "veasel-desktop-${VERSION}-mac-arm64.dmg" \
-            '.assets[] | select(.name == $asset_name) | .signed' "$RELEASE_MANIFEST")"
-          [[ "$DESKTOP_SIGNED" == true || "$DESKTOP_SIGNED" == false ]] || {
-            echo "::error::Verified macOS Desktop asset has no boolean signature status."
-            exit 1
-          }
-          DMG_MOUNT="$RUNNER_TEMP/veasel-dmg-mount"
-          mkdir -p "$DMG_MOUNT"
-          hdiutil attach -nobrowse -readonly -mountpoint "$DMG_MOUNT" "$DESKTOP_ASSET" >/dev/null
-          trap 'hdiutil detach "$DMG_MOUNT" >/dev/null 2>&1 || true' EXIT
-          DESKTOP_APP="$(python3 scripts/desktop_bundle.py detect "$DMG_MOUNT")"
-          hdiutil detach "$DMG_MOUNT" >/dev/null
-          trap - EXIT
-          CURRENT_VERSION="$(sed -nE 's/^  version "([^"]+)"$/\1/p' Casks/veasel-code.rb)"
-          CURRENT_SHA="$(sed -nE 's/^  sha256 "([^"]+)"$/\1/p' Casks/veasel-code.rb)"
+            DMG_MOUNT="$RUNNER_TEMP/veasel-dmg-mount"
+            mkdir -p "$DMG_MOUNT"
+            hdiutil attach -nobrowse -readonly -mountpoint "$DMG_MOUNT" "$DESKTOP_ASSET" >/dev/null
+            trap 'hdiutil detach "$DMG_MOUNT" >/dev/null 2>&1 || true' EXIT
+            DESKTOP_APP="$(python3 scripts/desktop_bundle.py detect "$DMG_MOUNT")"
+            hdiutil detach "$DMG_MOUNT" >/dev/null
+            trap - EXIT
+          fi
+
+          CURRENT_CLI_VERSION="$(sed -nE 's/^  version "([^"]+)"$/\1/p' Casks/veasel-code.rb)"
+          CURRENT_CLI_SHA="$(sed -nE 's/^  sha256 "([^"]+)"$/\1/p' Casks/veasel-code.rb)"
           CURRENT_DESKTOP_VERSION="$(sed -nE 's/^  version "([^"]+)"$/\1/p' Casks/veasel-desktop.rb)"
           CURRENT_DESKTOP_SHA="$(sed -nE 's/^  sha256 "([^"]+)"$/\1/p' Casks/veasel-desktop.rb)"
-          CURRENT_DESKTOP_APP="$(python3 scripts/desktop_bundle.py app-name Casks/veasel-desktop.rb)"
-          TITLE="chore: update Veasel Code to ${TAG}"
-          OPEN_PULL_REQUEST="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" | jq -c \
-            --arg title "$TITLE" \
-            --arg repository "$GITHUB_REPOSITORY" \
-            --arg branch_prefix "automation/cask-update-${TAG}-" \
-            '[.[] | select(
-              .title == $title and
-              .base.ref == "main" and
-              .head.repo.full_name == $repository and
-              .user.login == "github-actions[bot]" and
-              (.head.ref | startswith($branch_prefix))
-            )] | first // empty')"
-          EXISTING_PR="$(jq -r '.number // empty' <<< "$OPEN_PULL_REQUEST")"
-          EXISTING_BRANCH="$(jq -r '.head.ref // empty' <<< "$OPEN_PULL_REQUEST")"
-          if [[ "$CURRENT_VERSION" == "$VERSION" && "$CURRENT_SHA" == "$SHA" && \
-                "$CURRENT_DESKTOP_VERSION" == "$VERSION" && "$CURRENT_DESKTOP_SHA" == "$DESKTOP_SHA" && \
-                "$CURRENT_DESKTOP_APP" == "$DESKTOP_APP" ]]; then
+
+          EXISTING_PR=""
+          EXISTING_BRANCH=""
+          if [[ "$ALREADY_CURRENT" == "true" ]]; then
             SKIP_UPDATE=true
-            ALREADY_CURRENT=true
-            echo "::notice::Cask already matches verified release ${TAG}; skipping branch and PR steps while retaining the install smoke test."
-          elif [[ -n "$EXISTING_PR" ]]; then
-            SKIP_UPDATE=true
-            ALREADY_CURRENT=false
-            echo "::notice::An update PR for ${TAG} is already open; waiting for its review instead of creating a duplicate."
-            echo "existing_pr=$EXISTING_PR" >> "$GITHUB_OUTPUT"
+            echo "::notice::Both casks already match the newest verified immutable macOS releases (CLI ${CURRENT_CLI_VERSION}, Desktop ${CURRENT_DESKTOP_VERSION}); skipping branch and PR steps while retaining the install smoke test."
           else
-            SKIP_UPDATE=false
-            ALREADY_CURRENT=false
-            EXISTING_BRANCH="automation/cask-update-${TAG}-${GITHUB_RUN_ID}"
+            OPEN_PULL_REQUEST="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" | jq -c \
+              --arg title "$PR_TITLE" \
+              --arg repository "$GITHUB_REPOSITORY" \
+              --arg branch_prefix "$BRANCH_PREFIX" \
+              '[.[] | select(
+                .title == $title and
+                .base.ref == "main" and
+                .head.repo.full_name == $repository and
+                .user.login == "github-actions[bot]" and
+                (.head.ref | startswith($branch_prefix))
+              )] | first // empty')"
+            EXISTING_PR="$(jq -r '.number // empty' <<< "$OPEN_PULL_REQUEST")"
+            EXISTING_BRANCH="$(jq -r '.head.ref // empty' <<< "$OPEN_PULL_REQUEST")"
+            if [[ -n "$EXISTING_PR" ]]; then
+              SKIP_UPDATE=true
+              echo "::notice::An update PR (${PR_TITLE}) is already open (#${EXISTING_PR}); waiting for its review instead of creating a duplicate."
+              echo "existing_pr=$EXISTING_PR" >> "$GITHUB_OUTPUT"
+            else
+              SKIP_UPDATE=false
+              EXISTING_BRANCH="${BRANCH_PREFIX}${GITHUB_RUN_ID}"
+            fi
           fi
+
+          SUMMARY_CLI_TAG="${CLI_TAG:-v${CURRENT_CLI_VERSION}}"
+          SUMMARY_CLI_SHA="${CLI_SHA:-$CURRENT_CLI_SHA}"
+          SUMMARY_DESKTOP_TAG="${DESKTOP_TAG:-v${CURRENT_DESKTOP_VERSION}}"
+          SUMMARY_DESKTOP_SHA="${DESKTOP_SHA:-$CURRENT_DESKTOP_SHA}"
+
           {
-            echo "tag=$TAG"
-            echo "version=$VERSION"
-            echo "sha=$SHA"
-            echo "url=$URL"
+            echo "cli_tag=$CLI_TAG"
+            echo "cli_version=$CLI_VERSION"
+            echo "cli_sha=$CLI_SHA"
+            echo "cli_url=$CLI_URL"
+            echo "cli_update=$CLI_UPDATE"
+            echo "desktop_tag=$DESKTOP_TAG"
+            echo "desktop_version=$DESKTOP_VERSION"
             echo "desktop_sha=$DESKTOP_SHA"
             echo "desktop_url=$DESKTOP_URL"
             echo "desktop_signed=$DESKTOP_SIGNED"
             echo "desktop_app=$DESKTOP_APP"
+            echo "desktop_update=$DESKTOP_UPDATE"
+            echo "summary_cli_tag=$SUMMARY_CLI_TAG"
+            echo "summary_cli_sha=$SUMMARY_CLI_SHA"
+            echo "summary_desktop_tag=$SUMMARY_DESKTOP_TAG"
+            echo "summary_desktop_sha=$SUMMARY_DESKTOP_SHA"
+            echo "pr_title=$PR_TITLE"
             echo "branch=$EXISTING_BRANCH"
             echo "skip_update=$SKIP_UPDATE"
             echo "already_current=$ALREADY_CURRENT"
@@ -136,28 +164,28 @@ jobs:
       - name: Update cask metadata
         if: steps.release.outputs.skip_update != 'true'
         env:
-          VERSION: ${{ steps.release.outputs.version }}
-          URL: ${{ steps.release.outputs.url }}
-          SHA: ${{ steps.release.outputs.sha }}
+          CLI_UPDATE: ${{ steps.release.outputs.cli_update }}
+          CLI_VERSION: ${{ steps.release.outputs.cli_version }}
+          CLI_URL: ${{ steps.release.outputs.cli_url }}
+          CLI_SHA: ${{ steps.release.outputs.cli_sha }}
+          DESKTOP_UPDATE: ${{ steps.release.outputs.desktop_update }}
+          DESKTOP_VERSION: ${{ steps.release.outputs.desktop_version }}
           DESKTOP_URL: ${{ steps.release.outputs.desktop_url }}
           DESKTOP_SHA: ${{ steps.release.outputs.desktop_sha }}
           DESKTOP_SIGNED: ${{ steps.release.outputs.desktop_signed }}
           DESKTOP_APP: ${{ steps.release.outputs.desktop_app }}
         run: |
           ruby -e '
-            { "Casks/veasel-code.rb" => { "URL" => "url", "SHA" => "sha256" },
-              "Casks/veasel-desktop.rb" => { "DESKTOP_URL" => "url", "DESKTOP_SHA" => "sha256", "DESKTOP_APP" => "app" } }.each do |path, fields|
+            def update_cask(path, fields, version, desktop_signed: nil)
               body = File.read(path)
               fields.each do |variable, field|
                 pattern = /^  #{field} \".*\"$/
                 replacement = "  #{field} \"#{ENV.fetch(variable)}\""
                 abort "cask field missing: #{pattern}" unless body.sub!(pattern, replacement)
               end
-              version = ENV.fetch("VERSION")
               body.sub!(/^  version \".*\"$/, "  version \"#{version}\"") or abort "cask version missing: #{path}"
-              if path == "Casks/veasel-desktop.rb"
-                signed = ENV.fetch("DESKTOP_SIGNED") == "true"
-                status = if signed
+              unless desktop_signed.nil?
+                status = if desktop_signed
                   "The release manifest marks this installer signed."
                 else
                   "The release manifest marks this installer unsigned."
@@ -166,6 +194,23 @@ jobs:
                 abort "cask signature status missing: #{path}" unless body.sub!(status_line, "    #{status}")
               end
               File.write(path, body)
+            end
+
+            if ENV["CLI_UPDATE"] == "true"
+              update_cask(
+                "Casks/veasel-code.rb",
+                { "CLI_URL" => "url", "CLI_SHA" => "sha256" },
+                ENV.fetch("CLI_VERSION")
+              )
+            end
+
+            if ENV["DESKTOP_UPDATE"] == "true"
+              update_cask(
+                "Casks/veasel-desktop.rb",
+                { "DESKTOP_URL" => "url", "DESKTOP_SHA" => "sha256", "DESKTOP_APP" => "app" },
+                ENV.fetch("DESKTOP_VERSION"),
+                desktop_signed: ENV.fetch("DESKTOP_SIGNED") == "true"
+              )
             end
           '
           brew tap veasel-labs/tap "$GITHUB_WORKSPACE"
@@ -188,26 +233,36 @@ jobs:
         id: pull-request
         if: steps.release.outputs.skip_update != 'true'
         env:
-          TAG: ${{ steps.release.outputs.tag }}
-          VERSION: ${{ steps.release.outputs.version }}
+          CLI_UPDATE: ${{ steps.release.outputs.cli_update }}
+          CLI_TAG: ${{ steps.release.outputs.cli_tag }}
+          DESKTOP_UPDATE: ${{ steps.release.outputs.desktop_update }}
+          DESKTOP_TAG: ${{ steps.release.outputs.desktop_tag }}
+          PR_TITLE: ${{ steps.release.outputs.pr_title }}
           BRANCH: ${{ steps.release.outputs.branch }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh auth setup-git
           if git diff --quiet -- Casks/veasel-code.rb Casks/veasel-desktop.rb; then
-            echo "Casks already reflect ${TAG}."
+            echo "Casks already reflect the resolved releases."
             exit 0
+          fi
+          SCOPE_LINES=""
+          if [[ "$CLI_UPDATE" == "true" ]]; then
+            SCOPE_LINES="${SCOPE_LINES}- \`Casks/veasel-code.rb\`: ${CLI_TAG}\n"
+          fi
+          if [[ "$DESKTOP_UPDATE" == "true" ]]; then
+            SCOPE_LINES="${SCOPE_LINES}- \`Casks/veasel-desktop.rb\`: ${DESKTOP_TAG} (keeps the release manifest signature status explicit)\n"
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Casks/veasel-code.rb Casks/veasel-desktop.rb
-          git commit -m "chore: update Veasel Code to ${TAG}"
+          git commit -m "$PR_TITLE"
           git push --set-upstream origin "$BRANCH"
           cat > "$RUNNER_TEMP/cask-update-pr.md" <<EOF
           ## Summary
 
-          Update the Homebrew cask to verified Veasel release ${TAG}.
+          ${PR_TITLE#chore: } using verified immutable Veasel releases.
 
           ## Validation
 
@@ -215,18 +270,17 @@ jobs:
 
           ## Scope
 
-          CLI/TUI and Desktop cask versions, release URLs, and SHA-256 values.
-          The Desktop cask keeps the release manifest's signature status explicit.
+          $(printf '%b' "$SCOPE_LINES")
           EOF
           pull_request="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
             --head "$BRANCH" --json number --jq '.[0].number // empty')"
           if [[ -n "$pull_request" ]]; then
             gh pr edit "$pull_request" --repo "$GITHUB_REPOSITORY" \
-              --title "chore: update Veasel Code to ${TAG}" \
+              --title "$PR_TITLE" \
               --body-file "$RUNNER_TEMP/cask-update-pr.md"
           else
             pull_request_url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
-              --draft --title "chore: update Veasel Code to ${TAG}" \
+              --draft --title "$PR_TITLE" \
               --body-file "$RUNNER_TEMP/cask-update-pr.md")"
             pull_request="${pull_request_url##*/}"
           fi
@@ -286,8 +340,13 @@ jobs:
         if: steps.release.outputs.already_current == 'true' || steps.release.outputs.existing_pr != '' || steps.pull-request.outputs.number != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.release.outputs.tag }}
-          SHA: ${{ steps.release.outputs.sha }}
+          CLI_UPDATE: ${{ steps.release.outputs.cli_update }}
+          DESKTOP_UPDATE: ${{ steps.release.outputs.desktop_update }}
+          SUMMARY_CLI_TAG: ${{ steps.release.outputs.summary_cli_tag }}
+          SUMMARY_CLI_SHA: ${{ steps.release.outputs.summary_cli_sha }}
+          SUMMARY_DESKTOP_TAG: ${{ steps.release.outputs.summary_desktop_tag }}
+          SUMMARY_DESKTOP_SHA: ${{ steps.release.outputs.summary_desktop_sha }}
+          PR_TITLE: ${{ steps.release.outputs.pr_title }}
           NEW_PR: ${{ steps.pull-request.outputs.number || steps.release.outputs.existing_pr }}
           ALREADY_CURRENT: ${{ steps.release.outputs.already_current }}
         run: |
@@ -299,12 +358,13 @@ jobs:
               .head.repo.full_name == $repo and
               .user.login == "github-actions[bot]" and
               (.head.ref | startswith("automation/cask-update-")) and
-              (.title | startswith("chore: update Veasel Code to v"))
+              ((.title | startswith("chore: update Veasel Code to v")) or
+               (.title | startswith("chore: update Veasel Desktop to v")))
             ) | {number}]')"
           if [[ "$ALREADY_CURRENT" == "true" ]]; then
-            superseding="main now matches ${TAG} (SHA-256 ${SHA}); validation run https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            superseding="main already matches the newest verified releases (CLI ${SUMMARY_CLI_TAG}, SHA-256 ${SUMMARY_CLI_SHA}; Desktop ${SUMMARY_DESKTOP_TAG}, SHA-256 ${SUMMARY_DESKTOP_SHA}); validation run https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           else
-            superseding="superseded by https://github.com/${GITHUB_REPOSITORY}/pull/${NEW_PR}, which updates to verified release ${TAG}"
+            superseding="superseded by https://github.com/${GITHUB_REPOSITORY}/pull/${NEW_PR} (${PR_TITLE})"
           fi
           while IFS= read -r pull_request; do
             [[ -n "$pull_request" ]] || continue
@@ -312,10 +372,19 @@ jobs:
             [[ "$number" != "$NEW_PR" ]] || continue
             changed_files="$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json files --jq '[.files[].path] | unique | join(",")')"
             if [[ "$changed_files" != "Casks/veasel-code.rb" && \
+                  "$changed_files" != "Casks/veasel-desktop.rb" && \
                   "$changed_files" != "Casks/veasel-code.rb,Casks/veasel-desktop.rb" ]]; then
               echo "::error::Cannot close superseded PR #${number}; it changes unexpected files: ${changed_files}"
               exit 1
             fi
-            comment="Superseded: ${superseding}. This generated branch only changed the Veasel CLI/TUI and Desktop cask metadata. Closing its stale release proposal; the published release and existing artifacts are unchanged."
+            if [[ "$ALREADY_CURRENT" != "true" ]]; then
+              if [[ "$changed_files" == *"Casks/veasel-code.rb"* && "$CLI_UPDATE" != "true" ]]; then
+                continue
+              fi
+              if [[ "$changed_files" == *"Casks/veasel-desktop.rb"* && "$DESKTOP_UPDATE" != "true" ]]; then
+                continue
+              fi
+            fi
+            comment="Superseded: ${superseding}. This generated branch only changed the Veasel CLI/TUI and/or Desktop cask metadata. Closing its stale release proposal; the published release and existing artifacts are unchanged."
             gh pr close "$number" --repo "$GITHUB_REPOSITORY" --delete-branch --comment "$comment"
           done < <(jq -c '.[]' <<< "$open_updates")
