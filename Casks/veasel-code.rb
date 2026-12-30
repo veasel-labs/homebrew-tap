@@ -1,8 +1,8 @@
 cask "veasel-code" do
-  version "0.172.1-next.0"
-  sha256 "edc8fd0530310c47462809fd99f741e78578f8dac3a7b6ed7191bbb1eaeff9cc"
+  version "0.176.1-next.0"
+  sha256 "9818057f634651122f837e0b1db6411c01f646c14891d60bbef86ea38ad3b5c9"
 
-  url "https://github.com/veasel-labs/veasel/releases/download/v0.172.1-next.0/veasel-macOS.tar.gz"
+  url "https://github.com/veasel-labs/veasel/releases/download/v0.176.1-next.0/veasel-macOS.tar.gz"
   name "Veasel Code"
   desc "V-native AI coding agent with a local terminal interface"
   homepage "https://veasel.dev/"
