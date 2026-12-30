@@ -49,13 +49,15 @@ PRs that change no other files and links each closure to the replacement.
 
 ## Release sync
 
-The scheduled **Update cask** workflow follows the newest public Veasel release,
-verifies its CLI archive and Desktop DMG against the release manifest and
-GitHub's asset digests, then proposes both cask versions and digests in a draft
-PR. The updater also checks the exact tag source commit. The current CLI/TUI
-release is recorded in [`Casks/veasel-code.rb`](Casks/veasel-code.rb); the
-optional Desktop release is recorded in
-[`Casks/veasel-desktop.rb`](Casks/veasel-desktop.rb).
+The scheduled **Update cask** workflow scans recent immutable published Veasel
+releases and resolves the CLI/TUI archive (`veasel-code`) and Desktop DMG
+(`veasel-desktop`) independently. If a newer release is missing one platform
+artifact, the available cask still updates while the other stays on its newest
+verified release without downgrading. The updater verifies each asset against
+its release manifest, GitHub's asset digests, and exact tag source commit, then
+proposes changes in a draft PR. The current CLI/TUI release is recorded in
+[`Casks/veasel-code.rb`](Casks/veasel-code.rb); the optional Desktop release is
+recorded in [`Casks/veasel-desktop.rb`](Casks/veasel-desktop.rb).
 
 ## Support
 
