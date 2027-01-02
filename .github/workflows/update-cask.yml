@@ -29,10 +29,15 @@ jobs:
       - name: Resolve latest Veasel release
         id: release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN || github.token }}
+          HAS_AUTOMATION_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN != '' }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          AUTOMATION_LOGIN=""
+          if [[ "$HAS_AUTOMATION_TOKEN" == "true" ]]; then
+            AUTOMATION_LOGIN="$(gh api user --jq '.login // empty' 2>/dev/null || true)"
+          fi
           RESOLVED_JSON="$RUNNER_TEMP/resolved-releases.json"
           python3 scripts/resolve_releases.py \
             --cli-cask Casks/veasel-code.rb \
@@ -105,11 +110,12 @@ jobs:
               --arg title "$PR_TITLE" \
               --arg repository "$GITHUB_REPOSITORY" \
               --arg branch_prefix "$BRANCH_PREFIX" \
+              --arg automation_login "$AUTOMATION_LOGIN" \
               '[.[] | select(
                 .title == $title and
                 .base.ref == "main" and
                 .head.repo.full_name == $repository and
-                .user.login == "github-actions[bot]" and
+                (.user.login == "github-actions[bot]" or ($automation_login != "" and .user.login == $automation_login)) and
                 (.head.ref | startswith($branch_prefix))
               )] | first // empty')"
             EXISTING_PR="$(jq -r '.number // empty' <<< "$OPEN_PULL_REQUEST")"
@@ -150,6 +156,8 @@ jobs:
             echo "branch=$EXISTING_BRANCH"
             echo "skip_update=$SKIP_UPDATE"
             echo "already_current=$ALREADY_CURRENT"
+            echo "uses_automation_token=$HAS_AUTOMATION_TOKEN"
+            echo "automation_login=$AUTOMATION_LOGIN"
           } >> "$GITHUB_OUTPUT"
       - name: Prepare cask update branch
         if: steps.release.outputs.skip_update != 'true'
@@ -239,7 +247,7 @@ jobs:
           DESKTOP_TAG: ${{ steps.release.outputs.desktop_tag }}
           PR_TITLE: ${{ steps.release.outputs.pr_title }}
           BRANCH: ${{ steps.release.outputs.branch }}
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN || github.token }}
         run: |
           set -euo pipefail
           gh auth setup-git
@@ -289,18 +297,19 @@ jobs:
       - name: Refresh existing release PR branch
         if: steps.release.outputs.existing_pr != '' && steps.release.outputs.already_current != 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN || github.token }}
           PR_NUMBER: ${{ steps.release.outputs.existing_pr }}
         run: gh pr update-branch "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --rebase
 
-      - name: Validate exact cask PR head on macOS
-        if: steps.release.outputs.already_current != 'true'
+      - name: Validate exact cask PR head on macOS (fallback without RELEASE_AUTOMATION_TOKEN)
+        if: steps.release.outputs.already_current != 'true' && steps.release.outputs.uses_automation_token != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.release.outputs.branch }}
           BASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          echo "::notice::RELEASE_AUTOMATION_TOKEN is not configured; falling back to workflow_dispatch CI validation."
           branch_sha="$(git ls-remote origin "refs/heads/$BRANCH" | awk 'NR == 1 { print $1 }')"
           [[ "$branch_sha" =~ ^[0-9a-f]{40}$ ]] || {
             echo "::error::Unable to resolve the exact update branch SHA for $BRANCH."
@@ -336,10 +345,43 @@ jobs:
           fi
           gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status
 
+      - name: Verify required pull_request CI started automatically
+        if: steps.release.outputs.already_current != 'true' && steps.release.outputs.uses_automation_token == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
+          BRANCH: ${{ steps.release.outputs.branch }}
+        run: |
+          set -euo pipefail
+          branch_sha="$(git ls-remote origin "refs/heads/$BRANCH" | awk 'NR == 1 { print $1 }')"
+          [[ "$branch_sha" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::Unable to resolve the exact update branch SHA for $BRANCH."
+            exit 1
+          }
+          run_id=""
+          delay=10
+          for _ in $(seq 1 12); do
+            run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+              --branch "$BRANCH" --event pull_request --limit 10 \
+              --json databaseId,headSha \
+              | jq -r --arg expected_sha "$branch_sha" \
+                  '[.[] | select(.headSha == $expected_sha)] | first | .databaseId // empty')"
+            if [[ -n "$run_id" ]]; then
+              echo "Detected automatic pull_request CI run https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run_id} for ${branch_sha}."
+              break
+            fi
+            sleep "$delay"
+          done
+          if [[ -z "$run_id" ]]; then
+            echo "::error::Automatic pull_request CI did not start for exact PR head $branch_sha."
+            exit 1
+          fi
+          gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status
+
       - name: Close superseded automated release PRs
         if: steps.release.outputs.already_current == 'true' || steps.release.outputs.existing_pr != '' || steps.pull-request.outputs.number != ''
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN || github.token }}
+          AUTOMATION_LOGIN: ${{ steps.release.outputs.automation_login }}
           CLI_UPDATE: ${{ steps.release.outputs.cli_update }}
           DESKTOP_UPDATE: ${{ steps.release.outputs.desktop_update }}
           SUMMARY_CLI_TAG: ${{ steps.release.outputs.summary_cli_tag }}
@@ -353,10 +395,11 @@ jobs:
           set -euo pipefail
           open_updates="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" | jq \
             --arg repo "$GITHUB_REPOSITORY" \
+            --arg automation_login "$AUTOMATION_LOGIN" \
             '[.[] | select(
               .base.ref == "main" and
               .head.repo.full_name == $repo and
-              .user.login == "github-actions[bot]" and
+              (.user.login == "github-actions[bot]" or ($automation_login != "" and .user.login == $automation_login)) and
               (.head.ref | startswith("automation/cask-update-")) and
               ((.title | startswith("chore: update Veasel Code to v")) or
                (.title | startswith("chore: update Veasel Desktop to v")))
