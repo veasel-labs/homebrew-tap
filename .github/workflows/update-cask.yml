@@ -247,9 +247,17 @@ jobs:
           DESKTOP_TAG: ${{ steps.release.outputs.desktop_tag }}
           PR_TITLE: ${{ steps.release.outputs.pr_title }}
           BRANCH: ${{ steps.release.outputs.branch }}
-          GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN || github.token }}
+          AUTOMATION_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
+          FALLBACK_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          uses_automation=false
+          if [[ -n "$AUTOMATION_TOKEN" ]]; then
+            export GH_TOKEN="$AUTOMATION_TOKEN"
+            uses_automation=true
+          else
+            export GH_TOKEN="$FALLBACK_TOKEN"
+          fi
           gh auth setup-git
           if git diff --quiet -- Casks/veasel-code.rb Casks/veasel-desktop.rb; then
             echo "Casks already reflect the resolved releases."
@@ -266,7 +274,17 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Casks/veasel-code.rb Casks/veasel-desktop.rb
           git commit -m "$PR_TITLE"
-          git push --set-upstream origin "$BRANCH"
+          if ! git push --set-upstream origin "$BRANCH"; then
+            if [[ "$uses_automation" == "true" ]]; then
+              echo "::warning::RELEASE_AUTOMATION_TOKEN could not push to ${GITHUB_REPOSITORY}; falling back to github.token (grant contents:write and pull_requests:write on ${GITHUB_REPOSITORY} to enable automatic pull_request CI)."
+              export GH_TOKEN="$FALLBACK_TOKEN"
+              uses_automation=false
+              gh auth setup-git
+              git push --set-upstream origin "$BRANCH"
+            else
+              exit 1
+            fi
+          fi
           cat > "$RUNNER_TEMP/cask-update-pr.md" <<EOF
           ## Summary
 
@@ -287,29 +305,50 @@ jobs:
               --title "$PR_TITLE" \
               --body-file "$RUNNER_TEMP/cask-update-pr.md"
           else
-            pull_request_url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            if ! pull_request_url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
               --draft --title "$PR_TITLE" \
-              --body-file "$RUNNER_TEMP/cask-update-pr.md")"
+              --body-file "$RUNNER_TEMP/cask-update-pr.md")"; then
+              if [[ "$uses_automation" == "true" ]]; then
+                echo "::warning::RELEASE_AUTOMATION_TOKEN could not open a PR on ${GITHUB_REPOSITORY}; falling back to github.token."
+                export GH_TOKEN="$FALLBACK_TOKEN"
+                uses_automation=false
+                pull_request_url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+                  --draft --title "$PR_TITLE" \
+                  --body-file "$RUNNER_TEMP/cask-update-pr.md")"
+              else
+                exit 1
+              fi
+            fi
             pull_request="${pull_request_url##*/}"
           fi
           echo "number=$pull_request" >> "$GITHUB_OUTPUT"
+          echo "uses_automation_token=$uses_automation" >> "$GITHUB_OUTPUT"
 
       - name: Refresh existing release PR branch
         if: steps.release.outputs.existing_pr != '' && steps.release.outputs.already_current != 'true'
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN || github.token }}
+          AUTOMATION_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
+          FALLBACK_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.release.outputs.existing_pr }}
-        run: gh pr update-branch "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --rebase
+        run: |
+          set -euo pipefail
+          if [[ -n "$AUTOMATION_TOKEN" ]]; then
+            if GH_TOKEN="$AUTOMATION_TOKEN" gh pr update-branch "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --rebase; then
+              exit 0
+            fi
+            echo "::warning::RELEASE_AUTOMATION_TOKEN could not update PR #${PR_NUMBER}; falling back to github.token."
+          fi
+          GH_TOKEN="$FALLBACK_TOKEN" gh pr update-branch "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --rebase
 
       - name: Validate exact cask PR head on macOS (fallback without RELEASE_AUTOMATION_TOKEN)
-        if: steps.release.outputs.already_current != 'true' && steps.release.outputs.uses_automation_token != 'true'
+        if: steps.release.outputs.already_current != 'true' && steps.pull-request.outputs.uses_automation_token != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.release.outputs.branch }}
           BASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          echo "::notice::RELEASE_AUTOMATION_TOKEN is not configured; falling back to workflow_dispatch CI validation."
+          echo "::notice::RELEASE_AUTOMATION_TOKEN did not create the PR; falling back to workflow_dispatch CI validation."
           branch_sha="$(git ls-remote origin "refs/heads/$BRANCH" | awk 'NR == 1 { print $1 }')"
           [[ "$branch_sha" =~ ^[0-9a-f]{40}$ ]] || {
             echo "::error::Unable to resolve the exact update branch SHA for $BRANCH."
@@ -346,7 +385,7 @@ jobs:
           gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status
 
       - name: Verify required pull_request CI started automatically
-        if: steps.release.outputs.already_current != 'true' && steps.release.outputs.uses_automation_token == 'true'
+        if: steps.release.outputs.already_current != 'true' && steps.pull-request.outputs.uses_automation_token == 'true'
         env:
           GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
           BRANCH: ${{ steps.release.outputs.branch }}
@@ -380,7 +419,7 @@ jobs:
       - name: Close superseded automated release PRs
         if: steps.release.outputs.already_current == 'true' || steps.release.outputs.existing_pr != '' || steps.pull-request.outputs.number != ''
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           AUTOMATION_LOGIN: ${{ steps.release.outputs.automation_login }}
           CLI_UPDATE: ${{ steps.release.outputs.cli_update }}
           DESKTOP_UPDATE: ${{ steps.release.outputs.desktop_update }}
